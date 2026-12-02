@@ -26,6 +26,23 @@ const MCP_PATH = process.env.MCP_PATH || "/mcp";
 // sans bearer valide reçoit 401 + WWW-Authenticate (certains clients, ex. Grok,
 // ne lancent OAuth que sur un 401). /mcp reste anonyme-OK.
 const AUTH_PATH = `${MCP_PATH}/auth`;
+const allowQueryToken = process.env.MCP_ALLOW_QUERY_TOKEN?.trim().toLowerCase() !== "false";
+const authCounts = { bearer: new Map(), query: new Map() };
+const bearerDoc = "https://github.com/Wobani034/leparrain-mcp/blob/main/README.md#authentification-bearer";
+
+function recordAuth(mode, rawAgent, bearer, queryToken) {
+  // Ne garder que le nom de produit : les commentaires et versions sont libres.
+  const product = /^([a-z0-9._-]+)(?:\/|\s|$)/i.exec(rawAgent || "")?.[1];
+  let userAgent = product && ![bearer, queryToken].some((value) => value && product.includes(value))
+    ? product.slice(0, 64) : "(inconnu)";
+  const counts = authCounts[mode];
+  if (!counts.has(userAgent) && counts.size >= 256) userAgent = "(autres)";
+  const count = (counts.get(userAgent) || 0) + 1;
+  counts.set(userAgent, count);
+  console.info(JSON.stringify({ event: "mcp_auth", mode, userAgent, count }));
+  return userAgent;
+}
+
 const PLATFORM_OWNER = process.env.LP_PLATFORM_OWNER || "antoine";
 // Base publique pour le défi OAuth (resource_metadata du 401).
 const PUBLIC_BASE = (process.env.LP_PUBLIC_BASE || "https://leparrain.com").replace(/\/+$/, "");
@@ -131,7 +148,9 @@ const server = http.createServer(async (req, res) => {
   // invalide déclenche le défi OAuth, sans accès aux outils personnels.
   const authz = req.headers["authorization"] || "";
   const bearer = /^Bearer\s+(.+)$/i.exec(authz)?.[1]?.trim() || "";
-  const token = bearer || url.searchParams.get("k") || "";
+  const queryToken = url.searchParams.get("k") || "";
+  const queryDisabled = !allowQueryToken && !bearer && url.searchParams.has("k");
+  const token = bearer || (allowQueryToken ? queryToken : "");
   const attemptedAuth = Boolean(authz) || url.searchParams.has("k");
   const identity = token ? await validateToken(token) : null;
   // LP injoignable : c'est une panne de NOTRE côté, pas un token périmé. On
@@ -162,10 +181,24 @@ const server = http.createServer(async (req, res) => {
     return res.end(
       JSON.stringify({
         jsonrpc: "2.0",
-        error: { code: -32001, message: "Authentification requise : connectez-vous à Le Parrain." },
+        error: {
+          code: -32001,
+          message: queryDisabled
+            ? "Le jeton en URL est désactivé. Utilisez l’en-tête Authorization: Bearer <jeton>."
+            : "Authentification requise : connectez-vous à Le Parrain.",
+        },
         id: null,
       })
     );
+  }
+  const client = identity?.user_id
+    ? recordAuth(bearer ? "bearer" : "query", req.headers["user-agent"], bearer, queryToken)
+    : null;
+  if (identity?.user_id && !bearer) {
+    res.setHeader("Cache-Control", "no-store");
+    res.setHeader("Deprecation", "true");
+    res.setHeader("Sunset", "Wed, 31 Mar 2027 23:59:59 GMT");
+    res.setHeader("Link", `<${bearerDoc}>; rel="deprecation"`);
   }
   const caller = {
     user: identity?.user_id || null,
@@ -173,7 +206,7 @@ const server = http.createServer(async (req, res) => {
     emailConfirmed: identity?.email_confirmed || false,
     platformOwner: PLATFORM_OWNER,
     token,
-    client: req.headers["user-agent"] || null,
+    client,
   };
 
   // En stateless, seul POST porte du JSON-RPC.
@@ -208,8 +241,8 @@ const server = http.createServer(async (req, res) => {
   try {
     await mcp.connect(transport);
     await transport.handleRequest(req, res, body);
-  } catch (err) {
-    console.error("[leparrain-mcp] erreur requête :", err);
+  } catch {
+    console.error("[leparrain-mcp] erreur interne lors du traitement MCP");
     if (!res.headersSent) {
       send(res, 500, {
         jsonrpc: "2.0",

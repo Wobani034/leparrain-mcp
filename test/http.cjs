@@ -6,6 +6,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 
+const fixtureToken = require('node:crypto').randomUUID();
 const programs = [
   {
     slug: 'qonto', name: 'Qonto', category: 'Banque', description: 'Compte professionnel.',
@@ -24,7 +25,7 @@ const backend = http.createServer((req, res) => {
   const url = new URL(req.url, 'http://localhost');
   if (url.pathname === '/api/mcp/me') {
     const token = req.headers.authorization;
-    if (token === 'Bearer good') body = { user_id: 'user-1', email: 'test@example.com', email_confirmed: true };
+    if (token === 'Bearer good' || token === `Bearer ${fixtureToken}`) body = { user_id: 'user-1', email: 'test@example.com', email_confirmed: true };
     else if (token === 'Bearer down') { status = 503; body = { error: 'unavailable' }; }
     else { status = 401; body = { error: 'invalid token' }; }
   } else if (url.pathname === '/api/public/programs') {
@@ -45,9 +46,10 @@ const backend = http.createServer((req, res) => {
   res.end(JSON.stringify(body));
 });
 
-async function request(base, method, params, authorization) {
+async function request(base, method, params, authorization, userAgent) {
   const headers = { 'content-type': 'application/json', accept: 'application/json, text/event-stream' };
   if (authorization) headers.authorization = authorization;
+  if (userAgent) headers['user-agent'] = userAgent;
   const response = await fetch(base, {
     method: 'POST', headers,
     body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, ...(params ? { params } : {}) }),
@@ -55,16 +57,18 @@ async function request(base, method, params, authorization) {
   return { status: response.status, headers: response.headers, body: await response.json() };
 }
 
-async function main() {
-  backend.listen(0, '127.0.0.1');
-  await once(backend, 'listening');
-  const apiBase = `http://127.0.0.1:${backend.address().port}`;
-  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'leparrain-mcp-http-'));
+async function withServer(apiBase, tempDir, allowQueryToken, run) {
   const ledgerPath = path.join(tempDir, 'ledger.jsonl');
-  const child = spawn(process.execPath, [path.join(__dirname, '../src/http.js')], {
-    env: { ...process.env, LP_DATA_MODE: 'api', LP_API_BASE_URL: apiBase, LP_LEDGER_PATH: ledgerPath, PORT: '0' },
-    stdio: ['ignore', 'ignore', 'pipe'],
-  });
+  const env = { LP_DATA_MODE: 'api', LP_API_BASE_URL: apiBase, LP_LEDGER_PATH: ledgerPath, PORT: '0' };
+  if (allowQueryToken !== undefined) env.MCP_ALLOW_QUERY_TOKEN = allowQueryToken;
+  // Le serveur de test utilise uniquement sa configuration explicite.
+  const child = spawn(process.execPath, [
+    '-e', 'process.loadEnvFile = () => {}; import(process.argv[1])', path.join(__dirname, '../src/http.js'),
+  ], { cwd: tempDir, env, stdio: ['ignore', 'pipe', 'pipe'] });
+  const closed = once(child, 'close');
+  let stdout = '';
+  child.stdout.setEncoding('utf8');
+  child.stdout.on('data', (chunk) => { stdout += chunk; });
   let stderr = '';
   let base;
   child.stderr.setEncoding('utf8');
@@ -76,10 +80,21 @@ async function main() {
 
   try {
     for (let i = 0; !base && i < 100; i++) {
-      if (child.exitCode !== null) throw new Error(`MCP exited early: ${stderr}`);
+      if (child.exitCode !== null) throw new Error(`MCP exited early (code ${child.exitCode})`);
       await new Promise((resolve) => setTimeout(resolve, 50));
     }
-    assert.ok(base, `MCP failed to start: ${stderr}`);
+    assert.ok(base, 'MCP failed to start');
+    await run(base, ledgerPath);
+  } finally {
+    child.kill('SIGTERM');
+    await closed;
+    assert.ok(!stdout.includes(fixtureToken) && !stderr.includes(fixtureToken), 'Jeton dans les journaux');
+    assert.ok(!stdout.includes('?k=') && !stderr.includes('?k='), 'URL avec jeton dans les journaux');
+  }
+  return stdout + '\n' + stderr;
+}
+
+async function testExistingRoutes(base, ledgerPath) {
 
     const init = await request(base, 'initialize', {
       protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 'http-test', version: '1' },
@@ -181,9 +196,59 @@ async function main() {
     assert.equal(unavailable.status, 503);
     assert.equal(unavailable.headers.get('www-authenticate'), null);
     console.log('  ✓ HTTP MCP: anonymous discovery, protected tools, OAuth challenge, backend outage');
+}
+
+async function testAuthModes(apiBase, tempDir, flag) {
+  const agent = 'TestMigration';
+  const longAgent = 'Client'.repeat(12);
+  const logs = await withServer(apiBase, tempDir, flag, async (base) => {
+    const queryUrl = `${base}/auth?k=${fixtureToken}`;
+    const userAgent = `${agent}/1.0 ${fixtureToken}`;
+    const query = await request(queryUrl, 'tools/list', undefined, undefined, userAgent);
+    if (flag === 'false') {
+      assert.equal(query.status, 401);
+      assert.match(query.body.error.message, /Authorization: Bearer/);
+      assert.match(query.headers.get('www-authenticate'), /oauth-protected-resource/);
+    } else {
+      assert.equal(query.status, 200);
+      assert.ok(query.body.result.tools.some((t) => t.name === 'create_announcement'));
+      const unsupported = await fetch(queryUrl, { headers: { 'user-agent': userAgent } });
+      assert.equal(unsupported.status, 405);
+      for (const response of [query, unsupported]) {
+        assert.equal(response.headers.get('cache-control'), 'no-store');
+        assert.equal(response.headers.get('deprecation'), 'true');
+        assert.match(response.headers.get('sunset'), /^Wed, 31 Mar 2027 \d\d:\d\d:\d\d GMT$/);
+        assert.match(response.headers.get('link'), /rel="deprecation"/);
+        assert.equal(response.headers.get('warning'), null);
+      }
+    }
+    const bearer = await request(`${base}/auth?k=ignored`, 'tools/list', undefined, `Bearer ${fixtureToken}`, userAgent);
+    assert.equal(bearer.status, 200);
+    assert.ok(bearer.body.result.tools.some((t) => t.name === 'create_announcement'));
+    assert.equal(bearer.headers.get('deprecation'), null);
+    assert.equal(bearer.headers.get('sunset'), null);
+    const otherClient = await request(base, 'tools/list', undefined, `Bearer ${fixtureToken}`, longAgent);
+    assert.equal(otherClient.status, 200);
+  });
+  const events = logs.split('\n').filter((line) => line.includes('"userAgent"')).map((line) => JSON.parse(line.slice(line.indexOf('{'))));
+  const counts = (mode, userAgent = agent) => events
+    .filter((event) => event.mode === mode && event.userAgent === userAgent)
+    .map((event) => event.count);
+  assert.deepEqual(counts('query'), flag === 'false' ? [] : [1, 2]);
+  assert.deepEqual(counts('bearer'), [1]);
+  assert.deepEqual(counts('bearer', longAgent.slice(0, 64)), [1]);
+}
+
+async function main() {
+  backend.listen(0, '127.0.0.1');
+  await once(backend, 'listening');
+  const apiBase = `http://127.0.0.1:${backend.address().port}`;
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'leparrain-mcp-http-'));
+  try {
+    await withServer(apiBase, tempDir, undefined, testExistingRoutes);
+    for (const flag of [undefined, 'true', 'false']) await testAuthModes(apiBase, tempDir, flag);
+    console.log('  ✓ HTTP MCP : transition vers Bearer, compteurs et confidentialité des journaux');
   } finally {
-    child.kill('SIGTERM');
-    if (child.exitCode === null) await once(child, 'exit');
     backend.close();
     await once(backend, 'close');
     fs.rmSync(tempDir, { recursive: true, force: true });

@@ -78,6 +78,25 @@ Déploiement (serveur Plesk) : process PM2 `leparrain-mcp` (`src/http.js`, port
 127.0.0.1:3005), reverse-proxy nginx `location /mcp` dans le `vhost_nginx.conf`
 de leparrain.com. Process séparé : **aucun code ni base du Parrain**.
 
+#### Authentification Bearer
+
+Pour un client qui possède déjà un jeton, utilisez l’URL `https://leparrain.com/mcp`
+et envoyez le jeton dans l’en-tête `Authorization: Bearer <jeton>`.
+Si le client utilisait `?k=`, retirez ce paramètre de son URL.
+
+Le serveur accepte encore `?k=` par défaut (`MCP_ALLOW_QUERY_TOKEN=true`).
+La fin de prise en charge annoncée est le 31 mars 2027. Une fois les clients
+migrés, définissez `MCP_ALLOW_QUERY_TOKEN=false` et redémarrez le processus
+avec ce réglage pour refuser ce mode avec un HTTP 401. La date annoncée
+ne change pas automatiquement le réglage. Si les deux modes sont présents,
+le serveur utilise le Bearer.
+
+Pour suivre la migration, les événements JSON `mcp_auth` comptent les
+requêtes authentifiées par mode (`query` ou `bearer`) et par nom de produit
+du User-Agent (64 caractères maximum). Le compteur repart de zéro à chaque
+démarrage du processus. Les familles supplémentaires sont regroupées après
+256 entrées par mode.
+
 ### Option B — Local (stdio)
 
 **Claude Desktop** — `claude_desktop_config.json` :
