@@ -11,6 +11,16 @@ parrainage**.
 
 ---
 
+## Version 0.2.0
+
+- [Installation guidée](https://leparrain.com/connecteur-ia#connexion) pour Claude, ChatGPT, Codex et les autres clients.
+- `/mcp` conserve cinq outils publics. `/mcp/auth` exige OAuth dès l’initialisation.
+- `/mcp/openai` décrit aussi les outils personnels avant connexion. Ils répondent par un défi OAuth sans jamais lancer leur traitement tant que la personne n’est pas identifiée. Activer ce mode dans le plugin uniquement après mise à jour des métadonnées sur le site.
+- Six outils de compte supplémentaires : `list_my_announcements`, `list_my_links`, `get_my_opportunities`, `get_program_reviews`, `rate_program_referral`, `report_referral_feedback`.
+- Les sept actions qui publient ou envoient des données exigent `confirmed: true` après relecture. Le consentement du contact reste obligatoire en plus. Actualiser le catalogue des outils des clients. Une déclaration du client ne constitue pas à elle seule une preuve d’accord humain.
+- Les comparaisons incluent des résultats structurés. Les requêtes personnelles ne sont plus copiées dans la télémétrie. Chaque appel revérifie l’identité, y compris après révocation.
+- Le serveur web doit prendre en charge les nouvelles routes et les audiences avant d’activer le paquet mixte. Les comptes d’édition restent séparés.
+
 ## Démarrage rapide (POC)
 
 ```bash

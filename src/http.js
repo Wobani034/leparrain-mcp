@@ -26,6 +26,7 @@ const MCP_PATH = process.env.MCP_PATH || "/mcp";
 // sans bearer valide reçoit 401 + WWW-Authenticate (certains clients, ex. Grok,
 // ne lancent OAuth que sur un 401). /mcp reste anonyme-OK.
 const AUTH_PATH = `${MCP_PATH}/auth`;
+const MIXED_PATH = MCP_PATH + "/openai";
 const allowQueryToken = process.env.MCP_ALLOW_QUERY_TOKEN?.trim().toLowerCase() !== "false";
 const authCounts = { bearer: new Map(), query: new Map() };
 const bearerDoc = "https://github.com/Wobani034/leparrain-mcp/blob/main/README.md#authentification-bearer";
@@ -65,11 +66,8 @@ a.btn{display:inline-block;margin-top:1rem;background:linear-gradient(135deg,var
 <span class="badge">Connecteur IA</span>
 <h1>Le Parrain — connecteur pour assistants</h1>
 <p>Cette adresse permet à un assistant IA (Claude, ChatGPT) d'interroger l'annuaire de parrainage Le Parrain sans compte. Connectez-vous pour publier vos liens ou accéder à vos données personnelles. Elle n'est pas faite pour être ouverte dans un navigateur — d'où ce message.</p>
-<p style="color:var(--fg)"><strong>Pour l'utiliser dans Claude :</strong></p>
-<ol><li>Réglages → <strong>Connecteurs</strong> → <em>Ajouter un connecteur personnalisé</em>.</li>
-<li>Collez l'adresse <code>https://leparrain.com/mcp</code>.</li>
-<li>Explorez les programmes directement. Pour publier ou consulter votre compte, cliquez sur <strong>« Se connecter »</strong>.</li></ol>
-<a class="btn" href="https://leparrain.com/connecteur-ia">Comment ça marche</a>
+<p>Utilisez <code>https://leparrain.com/mcp</code> pour consulter les offres et <code>https://leparrain.com/mcp/auth</code> pour connecter votre compte.</p>
+<a class="btn" href="https://leparrain.com/connecteur-ia#connexion">Choisir mon assistant</a>
 <div class="foot">Vous cherchiez le site ? <a href="https://leparrain.com">leparrain.com</a></div>
 </div></body></html>`;
 
@@ -121,7 +119,8 @@ const server = http.createServer(async (req, res) => {
   }
 
   const requireAuth = url.pathname === AUTH_PATH;
-  if (url.pathname !== MCP_PATH && !requireAuth) {
+  const mixed = url.pathname === MIXED_PATH;
+  if (url.pathname !== MCP_PATH && !requireAuth && !mixed) {
     return send(res, 404, { error: "not_found", hint: `Le endpoint MCP est ${MCP_PATH}` });
   }
 
@@ -146,13 +145,14 @@ const server = http.createServer(async (req, res) => {
   // Token via header `Authorization: Bearer` (OAuth « Se connecter ») OU `?k=`
   // (lien legacy). Sans token, l'appelant est anonyme. Un token fourni mais
   // invalide déclenche le défi OAuth, sans accès aux outils personnels.
+  res.setHeader("Cache-Control", "private, no-store");
   const authz = req.headers["authorization"] || "";
   const bearer = /^Bearer\s+(.+)$/i.exec(authz)?.[1]?.trim() || "";
   const queryToken = url.searchParams.get("k") || "";
-  const queryDisabled = !allowQueryToken && !bearer && url.searchParams.has("k");
-  const token = bearer || (allowQueryToken ? queryToken : "");
+  const queryDisabled = (!allowQueryToken || mixed) && !bearer && url.searchParams.has("k");
+  const token = bearer || (allowQueryToken && !mixed ? queryToken : "");
   const attemptedAuth = Boolean(authz) || url.searchParams.has("k");
-  const identity = token ? await validateToken(token) : null;
+  const identity = token ? await validateToken(token, url.pathname) : null;
   // LP injoignable : c'est une panne de NOTRE côté, pas un token périmé. On
   // répond 503 (retryable) et SURTOUT pas 401 + WWW-Authenticate, qui ferait
   // jeter la session au connecteur et obligerait à recliquer « Se connecter ».
@@ -171,7 +171,7 @@ const server = http.createServer(async (req, res) => {
   }
   if ((attemptedAuth || requireAuth) && !identity?.user_id) {
     // RFC 9728 : métadonnées par ressource (insertion du chemin après /.well-known/...).
-    const meta = `${PUBLIC_BASE}/.well-known/oauth-protected-resource${requireAuth ? AUTH_PATH : ""}`;
+    const meta = `${PUBLIC_BASE}/.well-known/oauth-protected-resource${requireAuth || mixed ? url.pathname : ""}`;
     // RFC 6750 : error="invalid_token" seulement si un token a été fourni.
     const err = attemptedAuth ? `, error="invalid_token"` : "";
     res.writeHead(401, {
@@ -227,7 +227,7 @@ const server = http.createServer(async (req, res) => {
     });
   }
 
-  const mcp = buildServer({ caller });
+  const mcp = buildServer({ caller, mixed });
   const transport = new StreamableHTTPServerTransport({
     sessionIdGenerator: undefined, // stateless
     enableJsonResponse: true, // réponses JSON (CF-friendly)
