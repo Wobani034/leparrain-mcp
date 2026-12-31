@@ -1,6 +1,6 @@
 {
   "name": "leparrain-mcp",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "description": "Serveur MCP pour interroger l'annuaire de parrainage leparrain.com depuis un assistant IA (ChatGPT, Claude…) et injecter automatiquement le bon lien de parrainage.",
   "type": "module",
@@ -19,11 +19,11 @@
     "node": ">=20"
   },
   "dependencies": {
-    "@modelcontextprotocol/sdk": "^1.32.1",
+    "@modelcontextprotocol/sdk": "^1.32.3",
     "zod": "^4.6.5"
   },
   "license": "UNLICENSED",
   "overrides": {
-    "hono": "^4.13.7"
+    "hono": "^4.13.28"
   }
 }
