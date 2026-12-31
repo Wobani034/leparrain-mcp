@@ -33,6 +33,9 @@ const backend = http.createServer((req, res) => {
     body = { programs: slug ? programs.filter((p) => p.slug === slug) : programs };
   } else if (url.pathname === '/api/public/articles') {
     body = { articles: [{ title: 'Comparer les banques', url: 'https://leparrain.com/blog/banques' }] };
+  } else if (url.pathname === '/api/mcp/announcements' && req.method === 'GET') {
+    assert.equal(req.headers.authorization, 'Bearer good');
+    body = { count: 1, announcements: [{ program: 'qonto', title: 'Ma fiche', status: 'PUBLISHED', internal: 'private-test-field' }] };
   } else if (url.pathname === '/api/mcp/me/links') {
     body = { links: {} };
   } else if (url.pathname === '/api/mcp/usage' && req.method === 'POST') {
@@ -126,6 +129,15 @@ async function testExistingRoutes(base, ledgerPath) {
       assert.ok(!anonTools.includes(tool), `${tool} must require a user`);
     }
 
+    assert.equal(anonTools.length, 5);
+    const mixed = base + '/openai';
+    const inventory = (await request(mixed, 'tools/list')).body.result.tools;
+    assert.equal(inventory.length, 20);
+    const account = inventory.find(t => t.name === 'list_my_announcements');
+    assert.deepEqual(account._meta.securitySchemes, [{ type: 'oauth2', scopes: ['mcp'] }]);
+    const challenge = await request(mixed, 'tools/call', { name: account.name, arguments: {} });
+    assert.equal(challenge.body.result.isError, true);
+    assert.match(challenge.body.result._meta['mcp/www_authenticate'][0], /mcp\/openai/);
     const calls = [
       ['search_programs', { query: 'banque' }, 'Qonto'],
       ['get_program', { slug: 'qonto' }, 'qonto-ref'],
@@ -137,6 +149,10 @@ async function testExistingRoutes(base, ledgerPath) {
       const result = await request(base, 'tools/call', { name, arguments: args });
       assert.equal(result.status, 200, `${name}: ${JSON.stringify(result.body)}`);
       assert.match(JSON.stringify(result.body), new RegExp(expected), name);
+      if (name === 'compare_programs') {
+        assert.equal(result.body.result.structuredContent.a.slug, 'qonto');
+        assert.equal(result.body.result.structuredContent.authenticated, false);
+      }
     }
     assert.ok(fs.readFileSync(ledgerPath, 'utf8').trim(), 'search_programs writes placement ledger');
     assert.equal(usagePosts, 0, 'anonymous reads do not POST usage records');
@@ -161,6 +177,13 @@ async function testExistingRoutes(base, ledgerPath) {
       assert.ok(connectedTools.includes(tool), `${tool} must be available to connected users`);
     }
     assert.ok(!connectedTools.includes('suggest_program'), 'in-memory suggestions must not be exposed');
+    const mine = await request(base, 'tools/call', { name: account.name, arguments: {} }, 'Bearer good');
+    assert.equal(mine.body.result.structuredContent.announcements[0].title, 'Ma fiche');
+    assert.doesNotMatch(JSON.stringify(mine.body), /private-test-field/);
+    for (const name of ['rate_program_referral', 'report_referral_feedback', 'create_announcement',
+      'update_announcement', 'delete_announcement', 'request_cashback', 'recommend_contact']) {
+      assert.ok(inventory.find(t => t.name === name).inputSchema.required.includes('confirmed'));
+    }
     const connectedRead = await request(base, 'tools/call', { name: 'get_program', arguments: { slug: 'qonto' } }, 'Bearer good');
     assert.equal(connectedRead.status, 200);
     for (let i = 0; usagePosts === 0 && i < 20; i++) {

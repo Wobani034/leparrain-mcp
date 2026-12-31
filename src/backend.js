@@ -86,10 +86,8 @@ export async function fetchProgramBySlug(slug) {
 // ─────────────────────────────────────────────────────────────
 // Auth + écriture par token personnel (mode api uniquement).
 // Le MCP ne stocke aucun secret : il relaie le token à leparrain.com qui
-// valide et renvoie l'identité. Petit cache (60 s) pour éviter de revalider
-// à chaque requête.
+// valide et renvoie l'identité. Chaque requête vérifie la révocation.
 // ─────────────────────────────────────────────────────────────
-const tokenCache = new Map(); // token -> { identity, exp }
 
 async function lpFetch(pathname, init) {
   const ctrl = new AbortController();
@@ -111,18 +109,16 @@ export const BACKEND_UNAVAILABLE = Symbol("lp_backend_unavailable");
 
 /**
  * Valide un token personnel. Trois issues distinctes :
- *   - identité {user_id, email, email_confirmed} → token valide (cache 60 s) ;
- *   - null → LP a répondu 401/403, le token est RÉELLEMENT invalide (cache 15 s) ;
+ *   - identité {user_id, email, email_confirmed} → token valide ;
+ *   - null → LP a répondu 401/403, le token est RÉELLEMENT invalide ;
  *   - BACKEND_UNAVAILABLE → LP est HS ou lent (jamais mis en cache).
  */
-export async function validateToken(token) {
+export async function validateToken(token, resource = "/mcp") {
   if (!token || MODE !== "api" || !API_BASE) return null;
-  const cached = tokenCache.get(token);
-  if (cached && cached.exp > Date.now()) return cached.identity;
   let r;
   try {
     r = await lpFetch("/api/mcp/me", {
-      headers: { authorization: `Bearer ${token}`, accept: "application/json" },
+      headers: { "x-leparrain-resource": resource, authorization: `Bearer ${token}`, accept: "application/json" },
     });
   } catch {
     return BACKEND_UNAVAILABLE; // timeout / DNS / connexion refusée
@@ -130,7 +126,6 @@ export async function validateToken(token) {
   // Seul LP peut décréter qu'un token ne vaut rien. Le reste (500, 502, 503,
   // 429, page d'erreur nginx pendant un deploy) est transitoire.
   if (r.status === 401 || r.status === 403) {
-    tokenCache.set(token, { identity: null, exp: Date.now() + 15_000 });
     return null;
   }
   if (!r.ok) return BACKEND_UNAVAILABLE;
@@ -141,7 +136,6 @@ export async function validateToken(token) {
     return BACKEND_UNAVAILABLE; // 200 mais corps illisible = LP à moitié debout
   }
   if (!identity?.user_id) return BACKEND_UNAVAILABLE;
-  tokenCache.set(token, { identity, exp: Date.now() + 60_000 });
   return identity;
 }
 
@@ -206,18 +200,14 @@ export async function removeAnnouncement(token, program) {
 }
 
 // Liens de parrainage PUBLIÉS par l'utilisateur du token, indexés par slug.
-// Sert à faire ressortir SON lien plutôt que le lien plateforme. Cache 30 s.
-const linksCache = new Map(); // token -> { links, exp }
+// Sert à faire ressortir SON lien plutôt que le lien plateforme.
 export async function fetchMyLinks(token) {
   if (!token || MODE !== "api" || !API_BASE) return {};
-  const cached = linksCache.get(token);
-  if (cached && cached.exp > Date.now()) return cached.links;
   try {
     const r = await lpFetch("/api/mcp/me/links", {
       headers: { authorization: `Bearer ${token}`, accept: "application/json" },
     });
     const links = r.ok ? (await r.json()).links || {} : {};
-    linksCache.set(token, { links, exp: Date.now() + 30_000 });
     return links;
   } catch {
     return {};
@@ -397,7 +387,8 @@ export function reportUsage(caller, ev) {
   try {
     const body = JSON.stringify({
       tool: ev.tool,
-      query: ev.query != null ? String(ev.query).slice(0, 200) : null,
+      // Le statut de connexion ne nécessite aucun texte saisi.
+      query: null,
       result_count: typeof ev.count === "number" ? ev.count : null,
       ok: ev.ok !== false,
       source: "mcp",
@@ -411,4 +402,21 @@ export function reportUsage(caller, ev) {
   } catch {
     /* jamais bloquant */
   }
+}
+
+// Les chemins sont choisis par le serveur, jamais fournis par le modèle.
+export async function accountRequest(token, path, body) {
+  if (!token || MODE !== "api" || !API_BASE) throw new Error("Compte indisponible");
+  const response = await lpFetch("/api/mcp/" + path, {
+    method: body ? "POST" : "GET",
+    headers: {
+      authorization: "Bearer " + token,
+      accept: "application/json",
+      ...(body ? { "content-type": "application/json" } : {}),
+    },
+    redirect: "error",
+    ...(body ? { body: JSON.stringify(body) } : {}),
+  });
+  if (!response.ok) throw new Error("Action non confirmée");
+  return response.json();
 }
