@@ -19,7 +19,8 @@ const programs = [
 ];
 
 let usagePosts = 0;
-const backend = http.createServer((req, res) => {
+let matches = 0;
+const backend = http.createServer(async (req, res) => {
   let status = 200;
   let body;
   const url = new URL(req.url, 'http://localhost');
@@ -36,6 +37,15 @@ const backend = http.createServer((req, res) => {
   } else if (url.pathname === '/api/mcp/announcements' && req.method === 'GET') {
     assert.equal(req.headers.authorization, 'Bearer good');
     body = { count: 1, announcements: [{ program: 'qonto', title: 'Ma fiche', status: 'PUBLISHED', internal: 'private-test-field' }] };
+  } else if (url.pathname === '/api/mcp/discovery') {
+    assert.equal(req.method, 'POST');
+    assert.equal(url.search, '');
+    assert.equal(req.headers.authorization, 'Bearer good');
+    let data = '';
+    for await (const chunk of req) data += chunk;
+    assert.deepEqual(JSON.parse(data), { signals: [{ domain: 'qonto.com', evidence: 'facture' }] });
+    matches++;
+    body = { results: [{ slug: 'qonto', existing: true, internal: 'private-test-field' }], unmatched: [] };
   } else if (url.pathname === '/api/mcp/me/links') {
     body = { links: {} };
   } else if (url.pathname === '/api/mcp/usage' && req.method === 'POST') {
@@ -132,7 +142,7 @@ async function testExistingRoutes(base, ledgerPath) {
     assert.equal(anonTools.length, 5);
     const mixed = base + '/openai';
     const inventory = (await request(mixed, 'tools/list')).body.result.tools;
-    assert.equal(inventory.length, 20);
+    assert.equal(inventory.length, 21);
     const account = inventory.find(t => t.name === 'list_my_announcements');
     assert.deepEqual(account._meta.securitySchemes, [{ type: 'oauth2', scopes: ['mcp'] }]);
     const challenge = await request(mixed, 'tools/call', { name: account.name, arguments: {} });
@@ -177,6 +187,19 @@ async function testExistingRoutes(base, ledgerPath) {
       assert.ok(connectedTools.includes(tool), `${tool} must be available to connected users`);
     }
     assert.ok(!connectedTools.includes('suggest_program'), 'in-memory suggestions must not be exposed');
+    const match = { name: 'match_my_programs', arguments: { signals: [{ domain: 'qonto.com', evidence: 'facture' }] } };
+    assert.ok(!anonTools.includes(match.name));
+    assert.equal((await request(mixed, 'tools/call', match)).body.result.isError, true);
+    for (const extra of [{ domain: 'x@qonto.com' }, { code: 'private' }, { evidence: 'newsletter' }]) {
+      const bad = { ...match, arguments: { signals: [{ ...match.arguments.signals[0], ...extra }] } };
+      const rejected = await request(mixed, 'tools/call', bad, 'Bearer good');
+      assert.ok(rejected.body.error || rejected.body.result?.isError);
+    }
+    assert.equal(matches, 0);
+    const found = await request(mixed, 'tools/call', match, 'Bearer good');
+    assert.equal(matches, 1);
+    assert.deepEqual(found.body.result.structuredContent.results, [{ slug: 'qonto', existing: true }]);
+    assert.doesNotMatch(JSON.stringify(found.body), /private-test-field/);
     const mine = await request(base, 'tools/call', { name: account.name, arguments: {} }, 'Bearer good');
     assert.equal(mine.body.result.structuredContent.announcements[0].title, 'Ma fiche');
     assert.doesNotMatch(JSON.stringify(mine.body), /private-test-field/);

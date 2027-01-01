@@ -33,6 +33,24 @@ export const accountTools = {
       };
     },
   },
+  match_my_programs: {
+    title: "Retrouver mes parrainages",
+    description: "À la demande du membre, classe les domaines qu’il a validés selon la prime parrain, les clics et copies sur 30 jours et les autres annonces visibles. Aucune inscription ou conversion garantie. Aucune lecture de boîte mail. Jamais de message, adresse, code, lien ou donnée de contact. unmatched contient les numéros de lignes sans correspondance sûre, à partir de 1. existing indique une annonce existante. Ne retenir en priorité que les résultats priority=true.",
+    inputSchema: {
+      signals: z.array(z.strictObject({
+        domain: z.string().trim().toLowerCase().max(120).regex(/^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,24}$/),
+        evidence: z.enum(["compte", "parrainage", "facture", "commande", "bienvenue"])
+          .describe("compte si déclaré par le membre, parrainage si invitation personnelle à partager, sinon indice constaté. Exclure les newsletters."),
+      })).min(1).max(50),
+    },
+    post: true,
+    path: () => "discovery",
+    select: d => ({
+      unmatched: d.unmatched,
+      results: d.results.map(({ name, slug, evidence, reward, euros, interactions30d, otherAds, existing, priority, site, guide, editor }) =>
+        ({ name, slug, evidence, reward, euros, interactions30d, otherAds, existing, priority, site, guide, editor })),
+    }),
+  },
   get_my_opportunities: {
     title: "Mes opportunités",
     description: "Identifie les annonces à améliorer et les programmes sur lesquels vous pourriez publier.",
@@ -76,7 +94,7 @@ export const accountTools = {
 
 export async function accountResult(tool, token, args) {
   try {
-    const response = await accountRequest(token, tool.path(args), tool.write ? args : undefined);
+    const response = await accountRequest(token, tool.path(args), (tool.write || tool.post) ? args : undefined);
     const data = tool.select(response, args);
     return { text: JSON.stringify(data), data };
   } catch {
